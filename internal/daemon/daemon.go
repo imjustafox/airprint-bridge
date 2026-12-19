@@ -50,7 +50,7 @@ type Daemon struct {
 	cupsClient    *cups.Client
 	avahiManager  *avahi.Manager
 	mediaRegistry *media.Registry
-	ippServers    map[string]*ipp.Server
+	ippServer     *ipp.Server
 	log           zerolog.Logger
 }
 
@@ -75,7 +75,6 @@ func New(config Config, log zerolog.Logger) *Daemon {
 		cupsClient:    cupsClient,
 		avahiManager:  avahiManager,
 		mediaRegistry: mediaRegistry,
-		ippServers:    make(map[string]*ipp.Server),
 		log:           log.With().Str("component", "daemon").Logger(),
 	}
 }
@@ -102,83 +101,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 
-	// Get initial printer list
-	printers, err := d.cupsClient.GetPrinters()
-	if err != nil {
-		return fmt.Errorf("failed to get printers: %w", err)
-	}
-	d.log.Info().Int("count", len(printers)).Msg("discovered printers")
+	d.ippServer = ipp.NewServer(fmt.Sprintf(":%d", d.config.IPPPort), ipp.NewCUPSProxy(d.config.CUPSHost, d.config.CUPSPort), d.log)
+	d.log.Info().Str("local_ip", d.getLocalIP()).Msg("detected local IP")
 
-	// Start the IPP proxy server
-	cupsProxy := ipp.NewCUPSProxy(d.config.CUPSHost, d.config.CUPSPort)
-
-	// Determine local IP for advertising
-	localIP := d.getLocalIP()
-	d.log.Info().Str("local_ip", localIP).Msg("detected local IP")
-
-	// Start IPP server
-	listenAddr := fmt.Sprintf(":%d", d.config.IPPPort)
-
-	// For now, use first printer (we can expand to multiple later)
-	var printerConfig ipp.PrinterConfig
-	if len(printers) > 0 {
-		p := printers[0]
-
-		// Get media from CUPS, then apply profile overrides
-		cupsMedia := p.MediaReady
-		if len(cupsMedia) == 0 {
-			cupsMedia = p.MediaSupported
-		}
-		mediaList, mediaDefault := d.mediaRegistry.ApplyProfile(
-			p.Name,
-			p.MakeModel,
-			cupsMedia,
-			p.MediaDefault,
-		)
-
-		// Log whether we used a profile or CUPS defaults
-		if profile := d.mediaRegistry.GetProfile(p.Name, p.MakeModel); profile != nil {
-			d.log.Info().
-				Str("printer", p.Name).
-				Str("profile", profile.Name).
-				Strs("media", mediaList).
-				Str("default", mediaDefault).
-				Msg("using media profile override")
-		} else {
-			d.log.Debug().
-				Str("printer", p.Name).
-				Strs("cups_media", cupsMedia).
-				Str("cups_default", p.MediaDefault).
-				Msg("using CUPS media configuration")
-		}
-
-		printerConfig = ipp.PrinterConfig{
-			Name:           p.Name,
-			MakeModel:      p.MakeModel,
-			Location:       p.Location,
-			Color:          p.ColorSupported,
-			Duplex:         p.DuplexSupported,
-			Resolutions:    p.Resolutions,
-			MediaSupported: mediaList,
-			MediaReady:     mediaList, // Use the same filtered list
-			MediaDefault:   mediaDefault,
-		}
+	if err := d.syncPrinters(); err != nil {
+		return err
 	}
 
-	ippServer := ipp.NewServer(listenAddr, cupsProxy, printerConfig, d.log)
-
-	// Start IPP server in background
 	go func() {
-		if err := ippServer.ListenAndServe(); err != nil {
+		if err := d.ippServer.ListenAndServe(); err != nil {
 			d.log.Error().Err(err).Msg("IPP server failed")
 		}
 	}()
 	d.log.Info().Int("port", d.config.IPPPort).Msg("started IPP proxy server")
-
-	// Update Avahi service files
-	if err := d.avahiManager.UpdatePrinters(printers, d.config.SharedOnly, d.config.ExcludeList); err != nil {
-		d.log.Error().Err(err).Msg("failed to update service files")
-	}
 
 	// Set up signal handling
 	sigChan := make(chan os.Signal, 1)
@@ -214,7 +149,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
-// syncPrinters fetches printers from CUPS and updates Avahi service files
+// syncPrinters fetches printers from CUPS, serves them over IPP and updates Avahi service files
 func (d *Daemon) syncPrinters() error {
 	printers, err := d.cupsClient.GetPrinters()
 	if err != nil {
@@ -223,7 +158,49 @@ func (d *Daemon) syncPrinters() error {
 
 	d.log.Debug().Int("count", len(printers)).Msg("fetched printers from CUPS")
 
+	advertised := avahi.Advertised(printers, d.config.SharedOnly, d.config.ExcludeList)
+	served := make([]ipp.PrinterConfig, 0, len(advertised))
+	for _, p := range advertised {
+		served = append(served, d.ippPrinter(p))
+	}
+	d.ippServer.SetPrinters(served)
+
 	return d.avahiManager.UpdatePrinters(printers, d.config.SharedOnly, d.config.ExcludeList)
+}
+
+func (d *Daemon) ippPrinter(p cups.Printer) ipp.PrinterConfig {
+	cupsMedia := p.MediaReady
+	if len(cupsMedia) == 0 {
+		cupsMedia = p.MediaSupported
+	}
+	mediaList, mediaDefault := d.mediaRegistry.ApplyProfile(p.Name, p.MakeModel, cupsMedia, p.MediaDefault)
+
+	if profile := d.mediaRegistry.GetProfile(p.Name, p.MakeModel); profile != nil {
+		d.log.Debug().
+			Str("printer", p.Name).
+			Str("profile", profile.Name).
+			Strs("media", mediaList).
+			Str("default", mediaDefault).
+			Msg("using media profile override")
+	} else {
+		d.log.Debug().
+			Str("printer", p.Name).
+			Strs("cups_media", cupsMedia).
+			Str("cups_default", p.MediaDefault).
+			Msg("using CUPS media configuration")
+	}
+
+	return ipp.PrinterConfig{
+		Name:           p.Name,
+		MakeModel:      p.MakeModel,
+		Location:       p.Location,
+		Color:          p.ColorSupported,
+		Duplex:         p.DuplexSupported,
+		Resolutions:    p.Resolutions,
+		MediaSupported: mediaList,
+		MediaReady:     mediaList,
+		MediaDefault:   mediaDefault,
+	}
 }
 
 // shutdown performs cleanup and returns

@@ -37,38 +37,28 @@ func NewManager(serviceDir, filePrefix string, cupsPort int, log zerolog.Logger)
 }
 
 // UpdatePrinters updates service files based on current CUPS printers
+func Advertised(printers []cups.Printer, sharedOnly bool, excludeList []string) []cups.Printer {
+	exclude := make(map[string]bool, len(excludeList))
+	for _, name := range excludeList {
+		exclude[strings.ToLower(name)] = true
+	}
+	var advertised []cups.Printer
+	for _, printer := range printers {
+		if exclude[strings.ToLower(printer.Name)] || (sharedOnly && !printer.IsShared) || !printer.IsAccepting {
+			continue
+		}
+		advertised = append(advertised, printer)
+	}
+	return advertised
+}
+
 func (m *Manager) UpdatePrinters(printers []cups.Printer, sharedOnly bool, excludeList []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Build exclude map for quick lookup
-	exclude := make(map[string]bool)
-	for _, name := range excludeList {
-		exclude[strings.ToLower(name)] = true
-	}
-
-	// Track which printers we see this round
 	currentPrinters := make(map[string]bool)
 
-	for _, printer := range printers {
-		// Skip excluded printers
-		if exclude[strings.ToLower(printer.Name)] {
-			m.log.Debug().Str("printer", printer.Name).Msg("skipping excluded printer")
-			continue
-		}
-
-		// Skip non-shared printers if configured
-		if sharedOnly && !printer.IsShared {
-			m.log.Debug().Str("printer", printer.Name).Msg("skipping non-shared printer")
-			continue
-		}
-
-		// Skip printers that aren't accepting jobs
-		if !printer.IsAccepting {
-			m.log.Debug().Str("printer", printer.Name).Msg("skipping printer not accepting jobs")
-			continue
-		}
-
+	for _, printer := range Advertised(printers, sharedOnly, excludeList) {
 		filename := ServiceFileName(m.filePrefix, printer.Name)
 		currentPrinters[filename] = true
 

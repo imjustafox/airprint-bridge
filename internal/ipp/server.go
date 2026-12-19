@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/rs/zerolog"
 )
@@ -52,12 +53,17 @@ const (
 
 // Server is an IPP proxy server
 type Server struct {
-	listenAddr  string
-	cupsClient  CUPSClient
-	printerName string
-	printerURI  string
-	printer     PrinterConfig
-	log         zerolog.Logger
+	listenAddr string
+	cupsClient CUPSClient
+	log        zerolog.Logger
+
+	mu       sync.RWMutex
+	printers map[string]PrinterConfig
+}
+
+type target struct {
+	printer PrinterConfig
+	uri     string
 }
 
 // CUPSClient interface for forwarding jobs
@@ -81,25 +87,48 @@ type PrinterConfig struct {
 }
 
 // NewServer creates a new IPP server
-func NewServer(listenAddr string, cupsClient CUPSClient, printer PrinterConfig, log zerolog.Logger) *Server {
+func NewServer(listenAddr string, cupsClient CUPSClient, log zerolog.Logger) *Server {
 	return &Server{
-		listenAddr:  listenAddr,
-		cupsClient:  cupsClient,
-		printerName: printer.Name,
-		printerURI:  fmt.Sprintf("ipp://cups.local:%s/printers/%s", strings.Split(listenAddr, ":")[1], printer.Name),
-		printer:     printer,
-		log:         log.With().Str("component", "ipp-server").Logger(),
+		listenAddr: listenAddr,
+		cupsClient: cupsClient,
+		log:        log.With().Str("component", "ipp-server").Logger(),
+		printers:   map[string]PrinterConfig{},
 	}
+}
+
+func (s *Server) SetPrinters(printers []PrinterConfig) {
+	served := make(map[string]PrinterConfig, len(printers))
+	for _, p := range printers {
+		served[p.Name] = p
+	}
+	s.mu.Lock()
+	s.printers = served
+	s.mu.Unlock()
+}
+
+func (s *Server) printerFor(name string) (PrinterConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if name == "" && len(s.printers) == 1 {
+		for _, only := range s.printers {
+			return only, true
+		}
+	}
+	p, ok := s.printers[name]
+	return p, ok
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/printers/", s.handlePrinter)
+	return mux
 }
 
 // ListenAndServe starts the IPP server
 func (s *Server) ListenAndServe() error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleRoot)
-	mux.HandleFunc("/printers/", s.handlePrinter)
-
 	s.log.Info().Str("addr", s.listenAddr).Msg("starting IPP server")
-	return http.ListenAndServe(s.listenAddr, mux)
+	return http.ListenAndServe(s.listenAddr, s.Handler())
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -150,12 +179,22 @@ func (s *Server) handleIPP(w http.ResponseWriter, r *http.Request, printerName s
 		Str("printer", printerName).
 		Msg("received IPP request")
 
+	printer, ok := s.printerFor(printerName)
+	if !ok {
+		s.log.Warn().Str("printer", printerName).Uint16("operation", operation).Msg("no such printer")
+		w.Header().Set("Content-Type", "application/ipp")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(s.buildErrorResponse(requestID, StatusClientErrorNotFound))
+		return
+	}
+	t := target{printer: printer, uri: fmt.Sprintf("ipp://%s/printers/%s", r.Host, printer.Name)}
+
 	var response []byte
 	switch operation {
 	case OpGetPrinterAttributes:
-		response = s.handleGetPrinterAttributes(requestID, printerName)
+		response = s.handleGetPrinterAttributes(requestID, t)
 	case OpPrintJob:
-		response = s.handlePrintJob(requestID, printerName, body)
+		response = s.handlePrintJob(requestID, t, body)
 	case OpValidateJob:
 		response = s.handleValidateJob(requestID)
 	case OpGetJobs:
@@ -174,8 +213,8 @@ func (s *Server) handleIPP(w http.ResponseWriter, r *http.Request, printerName s
 	_, _ = w.Write(response)
 }
 
-func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string) []byte {
-	s.log.Debug().Str("printer", printerName).Msg("handling Get-Printer-Attributes")
+func (s *Server) handleGetPrinterAttributes(requestID uint32, t target) []byte {
+	s.log.Debug().Str("printer", t.printer.Name).Msg("handling Get-Printer-Attributes")
 
 	buf := &bytes.Buffer{}
 
@@ -193,10 +232,10 @@ func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string
 	_ = buf.WriteByte(TagPrinterAttrs)
 
 	// Required AirPrint attributes
-	s.writeAttribute(buf, TagURI, "printer-uri-supported", s.printerURI)
+	s.writeAttribute(buf, TagURI, "printer-uri-supported", t.uri)
 	s.writeAttribute(buf, TagKeyword, "uri-security-supported", "none")
 	s.writeAttribute(buf, TagKeyword, "uri-authentication-supported", "none")
-	s.writeAttribute(buf, TagNameWithoutLang, "printer-name", s.printerName)
+	s.writeAttribute(buf, TagNameWithoutLang, "printer-name", t.printer.Name)
 	s.writeAttribute(buf, TagEnum, "printer-state", int32(3)) // idle
 	s.writeAttribute(buf, TagKeyword, "printer-state-reasons", "none")
 	s.writeAttribute(buf, TagKeyword, "ipp-versions-supported", "2.0")
@@ -215,29 +254,28 @@ func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string
 	s.writeAttribute(buf, TagInteger, "queued-job-count", int32(0))
 	s.writeAttribute(buf, TagKeyword, "pdl-override-supported", "attempted")
 
-	// Use actual printer info
-	makeModel := s.printer.MakeModel
+	makeModel := t.printer.MakeModel
 	if makeModel == "" {
-		makeModel = s.printerName
+		makeModel = t.printer.Name
 	}
 	s.writeAttribute(buf, TagNameWithoutLang, "printer-make-and-model", makeModel)
 
-	location := s.printer.Location
+	location := t.printer.Location
 	if location == "" {
 		location = "Local"
 	}
 	s.writeAttribute(buf, TagTextWithoutLang, "printer-location", location)
 
-	s.writeAttribute(buf, TagBoolean, "color-supported", s.printer.Color)
+	s.writeAttribute(buf, TagBoolean, "color-supported", t.printer.Color)
 
 	// Media sizes from actual printer
 	// Prefer media-ready (what's loaded) over media-supported (all possible)
-	mediaList := s.printer.MediaReady
+	mediaList := t.printer.MediaReady
 	if len(mediaList) == 0 {
-		mediaList = s.printer.MediaSupported
+		mediaList = t.printer.MediaSupported
 	}
 
-	mediaDefault := s.printer.MediaDefault
+	mediaDefault := t.printer.MediaDefault
 	if mediaDefault == "" && len(mediaList) > 0 {
 		mediaDefault = mediaList[0]
 	}
@@ -253,7 +291,7 @@ func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string
 	}
 
 	// Sides
-	if s.printer.Duplex {
+	if t.printer.Duplex {
 		s.writeAttribute(buf, TagKeyword, "sides-supported", "one-sided")
 		s.writeAttributeMulti(buf, TagKeyword, "sides-supported", []string{
 			"two-sided-long-edge",
@@ -267,13 +305,13 @@ func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string
 
 	// URF capabilities - build from printer info
 	urfCaps := []string{"V1.4", "DM1"}
-	if s.printer.Color {
+	if t.printer.Color {
 		urfCaps = append(urfCaps, "SRGB24")
 	} else {
 		urfCaps = append(urfCaps, "W8")
 	}
-	if len(s.printer.Resolutions) > 0 {
-		urfCaps = append(urfCaps, fmt.Sprintf("RS%d", s.printer.Resolutions[0]))
+	if len(t.printer.Resolutions) > 0 {
+		urfCaps = append(urfCaps, fmt.Sprintf("RS%d", t.printer.Resolutions[0]))
 	} else {
 		urfCaps = append(urfCaps, "RS300")
 	}
@@ -289,8 +327,8 @@ func (s *Server) handleGetPrinterAttributes(requestID uint32, printerName string
 	return buf.Bytes()
 }
 
-func (s *Server) handlePrintJob(requestID uint32, printerName string, body []byte) []byte {
-	s.log.Info().Str("printer", printerName).Msg("handling Print-Job")
+func (s *Server) handlePrintJob(requestID uint32, t target, body []byte) []byte {
+	s.log.Info().Str("printer", t.printer.Name).Msg("handling Print-Job")
 
 	// Find where attributes end and document begins
 	docStart := s.findDocumentStart(body)
@@ -302,7 +340,7 @@ func (s *Server) handlePrintJob(requestID uint32, printerName string, body []byt
 	document := bytes.NewReader(body[docStart:])
 
 	// Forward to CUPS
-	jobID, err := s.cupsClient.PrintJob(s.printerName, document, "AirPrint Job", nil)
+	jobID, err := s.cupsClient.PrintJob(t.printer.Name, document, "AirPrint Job", nil)
 	if err != nil {
 		s.log.Error().Err(err).Msg("failed to forward job to CUPS")
 		return s.buildErrorResponse(requestID, StatusServerErrorInternalError)
@@ -322,7 +360,7 @@ func (s *Server) handlePrintJob(requestID uint32, printerName string, body []byt
 
 	buf.WriteByte(TagJobAttrs)
 	s.writeAttribute(buf, TagInteger, "job-id", int32(jobID))
-	s.writeAttribute(buf, TagURI, "job-uri", fmt.Sprintf("%s/jobs/%d", s.printerURI, jobID))
+	s.writeAttribute(buf, TagURI, "job-uri", fmt.Sprintf("%s/jobs/%d", t.uri, jobID))
 	s.writeAttribute(buf, TagEnum, "job-state", int32(3)) // pending
 
 	buf.WriteByte(TagEnd)
