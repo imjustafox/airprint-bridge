@@ -36,7 +36,7 @@ func TestGenerateServiceFile(t *testing.T) {
 	}
 
 	// Check name with hostname placeholder
-	if !strings.Contains(xml, "TestPrinter @ %h") {
+	if !strings.Contains(xml, `<name replace-wildcards="yes">TestPrinter @ %h</name>`) {
 		t.Error("missing printer name with hostname placeholder")
 	}
 

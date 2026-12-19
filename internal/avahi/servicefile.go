@@ -9,9 +9,14 @@ import (
 
 // ServiceGroup represents an Avahi service group XML structure
 type ServiceGroup struct {
-	XMLName xml.Name  `xml:"service-group"`
-	Name    string    `xml:"name"`
-	Service []Service `xml:"service"`
+	XMLName xml.Name    `xml:"service-group"`
+	Name    ServiceName `xml:"name"`
+	Service []Service   `xml:"service"`
+}
+
+type ServiceName struct {
+	Value            string `xml:",chardata"`
+	ReplaceWildcards string `xml:"replace-wildcards,attr,omitempty"`
 }
 
 // Service represents a single service within a service group
@@ -44,7 +49,10 @@ func GenerateServiceFile(printerName string, port int, txtRecords map[string]str
 	}
 
 	sg := ServiceGroup{
-		Name: fmt.Sprintf("%s @ %%h", sanitizeName(printerName)),
+		Name: ServiceName{
+			Value:            fmt.Sprintf("%s @ %%h", sanitizeName(printerName)),
+			ReplaceWildcards: "yes",
+		},
 		Service: []Service{
 			{
 				Type: "_ipp._tcp",
